@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c3326">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Askell Parcelles</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap">
+<style>
+:root{--ink:#16261d;--moss:#1c3326;--chalk:#f1f4ef;--line:#d5dcd1;--gorse:#f0c419;--mut:#5d6b61;--bad:#b3392b}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:16px/1.4 "Atkinson Hyperlegible",system-ui,sans-serif;color:var(--ink);background:var(--chalk);display:flex;flex-direction:column}
+header{background:var(--moss);color:#fff;display:flex;align-items:center;gap:10px;padding:8px 12px;padding-top:calc(8px + env(safe-area-inset-top,0px))}
+header h1{font-size:18px;margin:0;flex:1}
+select,input,button{font:inherit}
+select,input{border:1px solid var(--line);border-radius:8px;padding:8px;background:#fff;color:var(--ink);min-width:0}
+header select{background:#2b4a38;color:#fff;border-color:#47684f}
+main{flex:1;position:relative;overflow:hidden}
+#map{position:absolute;inset:0}
+#view{position:absolute;inset:0;overflow:auto;padding:14px;display:none}
+nav{display:flex;background:#fff;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom,0px)}
+nav button{flex:1;border:0;background:none;padding:12px 4px;font-weight:700;color:var(--mut);border-top:3px solid transparent}
+nav button.on{color:var(--moss);border-top-color:var(--gorse)}
+.btn{border:0;border-radius:8px;padding:10px 14px;font-weight:700;background:var(--gorse);color:var(--ink);cursor:pointer}
+.btn.alt{background:#fff;border:1px solid var(--line)}
+.btn.del{background:#fff;color:var(--bad);border:1px solid var(--bad)}
+.tools{position:absolute;z-index:500;top:10px;left:50px;display:flex;gap:6px;flex-wrap:wrap;right:10px}
+.tools .btn{box-shadow:0 1px 4px #0004}
+#sheet{position:absolute;z-index:600;left:0;right:0;bottom:0;max-height:72%;overflow:auto;background:#fff;border-radius:14px 14px 0 0;box-shadow:0 -4px 16px #0003;padding:14px;display:none}
+#sheet h2{margin:0 0 8px;font-size:20px}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center;flex-wrap:wrap}
+.row>*{flex:1}
+.big{font-size:28px;font-weight:700}
+.chip{display:inline-block;padding:2px 9px;border-radius:99px;font-size:13px;color:#fff;margin-right:4px}
+table{width:100%;border-collapse:collapse}
+td,th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+.mut{color:var(--mut);font-size:14px}
+.bar{height:18px;border-radius:4px}
+.lbl{background:none;border:0;box-shadow:none;color:#fff;font-weight:700;text-shadow:0 0 3px #000,0 0 3px #000}
+.lbl:before{display:none}
+#toast{position:fixed;z-index:9999;left:50%;transform:translateX(-50%);bottom:80px;background:var(--ink);color:#fff;padding:10px 16px;border-radius:8px;display:none;max-width:90%}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+h3{margin:0 0 8px}
+</style>
+</head>
+<body>
+<header><h1>Askell Parcelles</h1><select id="year" aria-label="Année"></select></header>
+<main>
+  <div id="map"></div>
+  <div class="tools" id="tools">
+    <button class="btn" onclick="loadRpg()">Charger le RPG ici</button>
+    <button class="btn alt" onclick="document.getElementById('gj').click()">Importer TelePAC / GeoJSON</button>
+    <input type="file" id="gj" accept=".shp,.dbf,.shx,.prj,.zip,.json,.geojson" multiple hidden>
+  </div>
+  <div id="sheet"></div>
+  <div id="view"></div>
+</main>
+<nav id="nav"></nav>
+<div id="toast"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const KEY='askell-parcelles-v1';
+const CU={"Prairie permanente":"#4f9d3f","Prairie temporaire":"#a6d46f","Céréales":"#e3b93a","Maïs":"#d9822b","Autre":"#8b7bb0","Non défini":"#9aa3a0"};
+const TYPES=["Fauche","Pâturage","Semis","Travail du sol","Fumier","Autre"];
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const today=()=>new Date().toISOString().slice(0,10);
+const fr=d=>d.split('-').reverse().join('/');
+const nf=n=>(Math.round(n*100)/100).toLocaleString('fr-FR');
+let S={parcels:[],inter:[],year:new Date().getFullYear()};
+try{const r=localStorage.getItem(KEY);if(r)S=Object.assign(S,JSON.parse(r))}catch(e){}
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){toast('Sauvegarde impossible dans ce navigateur')}};
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',3500)}
+const P=id=>S.parcels.find(p=>p.id===id);
+
+/* surface (ha) d'une géométrie WGS84 */
+function area(g){const R=6378137,r=Math.PI/180;
+ const ring=a=>{let s=0;for(let i=0;i<a.length-1;i++){const[x1,y1]=a[i],[x2,y2]=a[i+1];s+=(x2-x1)*r*(2+Math.sin(y1*r)+Math.sin(y2*r))}return Math.abs(s*R*R/2)};
+ const poly=p=>p.reduce((t,a,i)=>t+(i?-ring(a):ring(a)),0);
+ return (g.type==='Polygon'?poly(g.coordinates):g.coordinates.reduce((t,p)=>t+poly(p),0))/1e4}
+function cultFromCode(c){c=String(c||'').toUpperCase();
+ if(/^(PPH|SPH|SPL|SNE)/.test(c))return'Prairie permanente';
+ if(/^(PTR|PRL|MLG|LUZ|TRE|FAG)/.test(c))return'Prairie temporaire';
+ if(/^MI/.test(c))return'Maïs';
+ if(/^(BT|BD|OR|TT|AV|SG|SE|CAH|MH|EPE|MPC|MCR)/.test(c))return'Céréales';
+ return c?'Autre':'Non défini'}
+
+/* ---------- carte ---------- */
+if(typeof L==='undefined'){document.body.insertAdjacentHTML('afterbegin','<p style="padding:20px">Impossible de charger la carte (Leaflet). Vérifiez votre connexion internet.</p>')}
+const map=L.map('map',{zoomControl:true}).setView([47.70,-3.11],14);
+const ign=(layer,fmt)=>L.tileLayer(`https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${layer}&STYLE=normal&FORMAT=${fmt}&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}`,{maxZoom:19,attribution:'© IGN'});
+const sat=ign('ORTHOIMAGERY.ORTHOPHOTOS','image/jpeg').addTo(map);
+const plan=ign('GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2','image/png');
+const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'});
+L.control.layers({'Satellite':sat,'Plan IGN':plan,'OpenStreetMap':osm},null,{position:'bottomright'}).addTo(map);
+const rpgLayer=L.layerGroup().addTo(map),farm=L.layerGroup().addTo(map);
+let rpgFeats=[];
+
+function draw(){farm.clearLayers();
+ S.parcels.forEach(p=>{const c=CU[p.cult[S.year]||'Non défini'];
+  L.geoJSON({type:'Feature',geometry:p.geom},{style:{color:'#fff',weight:2,fillColor:c,fillOpacity:.6}})
+   .bindTooltip(esc(p.name),{permanent:map.getZoom()>=15,direction:'center',className:'lbl'})
+   .on('click',()=>openFiche(p.id)).addTo(farm)})}
+map.on('zoomend',draw);
+
+async function loadRpg(){
+ if(map.getZoom()<14)return toast('Zoomez davantage (niveau 14 minimum)');
+ const b=map.getBounds();
+ const u=`https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=RPG.LATEST:parcelles_graphiques&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT=1500&BBOX=${b.getSouth()},${b.getWest()},${b.getNorth()},${b.getEast()},urn:ogc:def:crs:EPSG::4326`;
+ toast('Chargement du RPG…');
+ try{const r=await fetch(u);if(!r.ok)throw 0;const j=await r.json();showRpg(j.features||[]);toast((j.features||[]).length+' parcelles RPG chargées. Touchez-en une pour l’ajouter.')}
+ catch(e){toast('RPG indisponible. Importez un fichier GeoJSON (WGS84) à la place.')}}
+function showRpg(feats){
+ const done=new Set(S.parcels.map(p=>p.rpg).filter(Boolean));
+ const gp=(pr,k)=>pr?.[k]??pr?.[k.toUpperCase()];
+ rpgFeats=feats.filter(f=>f.geometry&&/Polygon/.test(f.geometry.type)&&!done.has(String(gp(f.properties,'id_parcel')??f.id)));
+ rpgLayer.clearLayers();
+ rpgFeats.forEach(f=>L.geoJSON(f,{style:{color:'#ffd23f',weight:1,fillColor:'#ffd23f',fillOpacity:.12}}).on('click',e=>{
+  L.DomEvent.stopPropagation(e);const pr=f.properties||{};
+  const ha=gp(pr,'surf_parc')??area(f.geometry);
+  const el=document.createElement('div');
+  el.innerHTML=`<b>Parcelle RPG ${esc(gp(pr,'id_parcel')??f.id??'')}</b><br>${nf(+ha)} ha · ${esc(gp(pr,'code_cultu')||'culture ?')}<div class="row"><input placeholder="Nom (ex. Prairie du bas)"><button class="btn">Ajouter</button></div>`;
+  el.querySelector('button').onclick=()=>addRpg(f,el.querySelector('input').value.trim());
+  L.popup().setLatLng(e.latlng).setContent(el).openOn(map)}).addTo(rpgLayer))}
+function addRpg(f,name){
+ const pr=f.properties||{},g=k=>pr[k]??pr[k.toUpperCase()],ha=+g('surf_parc')||area(f.geometry);
+ const p={id:'p'+Date.now(),name:name||'Parcelle '+(S.parcels.length+1),ilot:'',geom:f.geometry,ha:Math.round(ha*100)/100,
+  rpg:String(g('id_parcel')??f.id??''),code:g('code_cultu')||'',cult:{[S.year]:cultFromCode(g('code_cultu'))}};
+ S.parcels.push(p);save();map.closePopup();showRpg(rpgFeats);draw();openFiche(p.id)}
+/* ---------- import TelePAC (shapefile) et GeoJSON ---------- */
+function l93(x,y){const n=0.725607765053267,C=11754255.426096,e=0.08181919112,xs=700000,ys=12655612.049876;
+ const R=Math.hypot(x-xs,y-ys),g=Math.atan((x-xs)/(ys-y)),L=-Math.log(R/C)/n;let p=2*Math.atan(Math.exp(L))-Math.PI/2;
+ for(let i=0;i<6;i++)p=2*Math.atan(Math.pow((1+e*Math.sin(p))/(1-e*Math.sin(p)),e/2)*Math.exp(L))-Math.PI/2;
+ return[(3*Math.PI/180+g/n)*180/Math.PI,p*180/Math.PI]}
+function parseShp(buf,prj){const v=new DataView(buf),out=[];
+ const lam=prj?!/GCS_|GEOGCS/.test(prj)||/PROJCS/.test(prj):null;
+ let p=100;
+ while(p+12<=buf.byteLength){const len=v.getInt32(p+4)*2,t=v.getInt32(p+8,true);
+  if(t===5||t===15||t===25){const np=v.getInt32(p+44,true),npt=v.getInt32(p+48,true);
+   const parts=[];for(let i=0;i<np;i++)parts.push(v.getInt32(p+52+4*i,true));
+   const o=p+52+4*np,pts=[];for(let i=0;i<npt;i++)pts.push([v.getFloat64(o+16*i,true),v.getFloat64(o+16*i+8,true)]);
+   const rings=parts.map((s,i)=>pts.slice(s,i+1<np?parts[i+1]:npt));
+   const conv=r=>r.map(([x,y])=>(lam??Math.abs(x)>180)?l93(x,y):[x,y]);
+   const sa=r=>r.reduce((a,c,i)=>i?a+(c[0]-r[i-1][0])*(c[1]+r[i-1][1]):0,0); /* >0 = horaire = contour extérieur */
+   const polys=[];rings.forEach(r=>{const c=conv(r);if(sa(r)>=0||!polys.length)polys.push([c]);else polys[polys.length-1].push(c)});
+   out.push(polys.length===1?{type:'Polygon',coordinates:polys[0]}:{type:'MultiPolygon',coordinates:polys})}
+  else out.push(null);
+  p+=8+len}
+ return out}
+function parseDbf(buf){const v=new DataView(buf),n=v.getUint32(4,true),hl=v.getUint16(8,true),rl=v.getUint16(10,true),fs=[];
+ const dec=new TextDecoder('windows-1252');
+ for(let i=32;v.getUint8(i)!==13;i+=32){fs.push({n:dec.decode(new Uint8Array(buf,i,11)).replace(/\0.*/,''),l:v.getUint8(i+16)})}
+ const rows=[];for(let r=0;r<n;r++){let o=hl+r*rl+1;const row={};
+  fs.forEach(f=>{row[f.n]=dec.decode(new Uint8Array(buf,o,f.l)).replace(/\0/g,'').trim();o+=f.l});rows.push(row)}
+ return rows}
+async function readFiles(files){const m={};
+ for(const f of files){const nm=f.name.toLowerCase();
+  if(nm.endsWith('.zip')){if(typeof JSZip==='undefined')throw'zip';const z=await JSZip.loadAsync(await f.arrayBuffer());
+   for(const k of Object.keys(z.files)){const e=k.toLowerCase().match(/\.(shp|dbf|prj|json|geojson)$/);if(e)m[e[1]]=e[1]==='shp'||e[1]==='dbf'?await z.files[k].async('arraybuffer'):await z.files[k].async('string')}}
+  else{const e=nm.match(/\.(shp|dbf|prj|json|geojson)$/);if(e)m[e[1]]=e[1]==='shp'||e[1]==='dbf'?await f.arrayBuffer():await f.text()}}
+ if(m.geojson||m.json)return JSON.parse(m.geojson||m.json);
+ if(!m.shp)throw'shp';
+ const g=parseShp(m.shp,m.prj),d=m.dbf?parseDbf(m.dbf):[];
+ return{type:'FeatureCollection',features:g.map((geometry,i)=>({type:'Feature',geometry,properties:d[i]||{}})).filter(f=>f.geometry)}}
+function importPac(fs){let add=0,upd=0;
+ fs.forEach(f=>{const q=f.properties,key='PAC'+q.CAMPAGNE+'-'+q.NUMERO_I+'-'+q.NUMERO_P,ha=+q.SURF||area(f.geometry),yr=+q.CAMPAGNE||S.year;
+  let p=S.parcels.find(x=>x.rpg===key);
+  if(p){upd++}else{p={id:'p'+Date.now()+add,name:'Îlot '+q.NUMERO_I+' - P'+q.NUMERO_P,cult:{},rpg:key};S.parcels.push(p);add++}
+  Object.assign(p,{geom:f.geometry,ha,ilot:String(q.NUMERO_I),code:q.TYPE,bio:q.AGRIBIO==='1'});
+  p.cult[yr]=cultFromCode(q.TYPE)});
+ const yr=+fs[0].properties.CAMPAGNE;if(yr&&[...$('#year').options].some(o=>+o.value===yr)){S.year=yr;$('#year').value=yr}
+ save();draw();const b=L.geoJSON(fs).getBounds();if(b.isValid())map.fitBounds(b);
+ toast(add+' parcelles ajoutées'+(upd?', '+upd+' mises à jour':'')+' depuis TelePAC')}
+$('#gj').onchange=async e=>{const files=[...e.target.files];e.target.value='';if(!files.length)return;
+ try{const j=await readFiles(files),fs=j.type==='FeatureCollection'?j.features:[j];
+  if(fs[0]?.properties&&'NUMERO_I' in fs[0].properties&&'NUMERO_P' in fs[0].properties)importPac(fs);
+  else{showRpg(fs);const g=L.geoJSON(fs);if(g.getBounds().isValid())map.fitBounds(g.getBounds());toast(fs.length+' parcelles importées : touchez-en une pour l’ajouter')}}
+ catch(err){toast(err==='shp'?'Sélectionnez aussi le fichier .shp (avec .dbf et .shx) ou le .zip':'Fichier illisible (shapefile, zip ou GeoJSON attendu)')}};
+
+/* ---------- fiche parcelle ---------- */
+function openFiche(id){const p=P(id);if(!p)return;
+ const y=S.year,sh=$('#sheet');
+ const hist=[y-1,y-2,y-3].map(a=>`<span class="chip" style="background:${CU[p.cult[a]||'Non défini']}">${a} : ${esc(p.cult[a]||'—')}</span>`).join('');
+ const its=S.inter.filter(i=>i.pid===id).sort((a,b)=>b.date.localeCompare(a.date));
+ sh.innerHTML=`<div class="row"><h2 style="flex:1">${esc(p.name)}</h2><button class="btn alt" style="flex:0" onclick="closeFiche()">Fermer</button></div>
+ <div class="big">${nf(p.ha)} ha</div>${p.code?`<div class="mut">Code PAC : ${esc(p.code)}${p.bio?' · Bio':''}${p.ilot?' · Îlot '+esc(p.ilot):''}</div>`:''}
+ <div class="row"><input id="fn" value="${esc(p.name)}" aria-label="Nom"><input id="fi" value="${esc(p.ilot)}" placeholder="Îlot" aria-label="Îlot"></div>
+ <label class="mut">Culture ${y}</label>
+ <div class="row"><select id="fc">${Object.keys(CU).map(c=>`<option ${c===(p.cult[y]||'Non défini')?'selected':''}>${c}</option>`).join('')}</select>
+ <button class="btn" onclick="saveFiche('${id}')">Enregistrer</button></div>
+ <div class="mut">Historique des cultures</div><div style="margin:6px 0 12px">${hist}</div>
+ <h3>Nouvelle intervention</h3>${formInter(id)}
+ <h3 style="margin-top:14px">Dernières interventions</h3>
+ ${its.length?its.map(i=>`<div class="row"><span style="flex:0 0 78px">${fr(i.date)}</span><span>${esc(i.type)}${i.qty!=null?' · '+nf(i.qty):''} ${esc(i.note)}</span><button class="btn del" style="flex:0" onclick="delInter('${i.id}','${id}')" aria-label="Supprimer">×</button></div>`).join(''):'<p class="mut">Aucune intervention enregistrée.</p>'}
+ <div class="row"><button class="btn alt" onclick="zoomTo('${id}')">Voir sur la carte</button><button class="btn del" onclick="delParcel('${id}')">Supprimer la parcelle</button></div>`;
+ sh.style.display='block';if(curTab!=='map')go('map');zoomTo(id,true)}
+function closeFiche(){$('#sheet').style.display='none'}
+function zoomTo(id,soft){const p=P(id);if(!p)return;const b=L.geoJSON({type:'Feature',geometry:p.geom}).getBounds();
+ map.fitBounds(b,{paddingBottomRight:[0,soft?window.innerHeight*.45:0],maxZoom:17})}
+function saveFiche(id){const p=P(id);p.name=$('#fn').value.trim()||p.name;p.ilot=$('#fi').value.trim();p.cult[S.year]=$('#fc').value;save();draw();openFiche(id);toast('Enregistré')}
+function delParcel(id){if(!confirm('Supprimer cette parcelle et ses interventions ?'))return;
+ S.parcels=S.parcels.filter(p=>p.id!==id);S.inter=S.inter.filter(i=>i.pid!==id);save();closeFiche();draw()}
+function formInter(pid,sel){return`<div class="row">${sel?`<select id="ip">${S.parcels.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>`:''}
+ <select id="it">${TYPES.map(t=>`<option>${t}</option>`).join('')}</select><input id="id" type="date" value="${today()}"></div>
+ <div class="row"><input id="iq" type="number" step="any" placeholder="Quantité (t de fumier…)"><input id="in" placeholder="Note (ex. brebis, 12 bêtes)"></div>
+ <button class="btn" onclick="addInter(${pid?`'${pid}'`:'null'})">Ajouter l’intervention</button>`}
+function addInter(pid){pid=pid||$('#ip')?.value;if(!pid)return toast('Ajoutez d’abord une parcelle');
+ const q=$('#iq').value;S.inter.push({id:'i'+Date.now(),pid,type:$('#it').value,date:$('#id').value||today(),qty:q===''?null:+q,note:$('#in').value.trim()});
+ save();toast('Intervention ajoutée');curTab==='map'?openFiche(pid):go(curTab)}
+function delInter(iid,pid){S.inter=S.inter.filter(i=>i.id!==iid);save();pid?openFiche(pid):go(curTab)}
+
+/* ---------- onglets ---------- */
+const TABS=[['map','Carte'],['cult','Cultures'],['inter','Interventions'],['stats','Bilan']];
+let curTab='map';
+$('#nav').innerHTML=TABS.map(([k,l])=>`<button id="t-${k}" onclick="go('${k}')">${l}</button>`).join('');
+function go(k){curTab=k;TABS.forEach(([t])=>$('#t-'+t).classList.toggle('on',t===k));
+ const m=k==='map';$('#map').style.display=m?'block':'none';$('#tools').style.display=m?'flex':'none';
+ $('#view').style.display=m?'none':'block';if(!m)closeFiche();
+ if(m){map.invalidateSize();draw()}else $('#view').innerHTML=({cult:vCult,inter:vInter,stats:vStats})[k]()}
+const empty='<div class="card">Aucune parcelle pour le moment. Sur la carte, touchez « Charger le RPG ici », puis touchez vos parcelles pour les ajouter.</div>';
+
+function vCult(){if(!S.parcels.length)return empty;const y=S.year;
+ return`<h3>Assolement ${y}</h3><table><tr><th>Parcelle</th><th>ha</th><th>${y}</th><th class="mut">${y-1}</th></tr>
+ ${S.parcels.map(p=>`<tr><td>${esc(p.name)}</td><td>${nf(p.ha)}</td><td><select onchange="setCult('${p.id}',this.value)">${Object.keys(CU).map(c=>`<option ${c===(p.cult[y]||'Non défini')?'selected':''}>${c}</option>`).join('')}</select></td><td class="mut">${esc(p.cult[y-1]||'—')}</td></tr>`).join('')}</table>`}
+function setCult(id,v){P(id).cult[S.year]=v;save()}
+
+function vInter(){if(!S.parcels.length)return empty;
+ const its=S.inter.slice().sort((a,b)=>b.date.localeCompare(a.date));
+ return`<div class="card"><h3>Nouvelle intervention</h3>${formInter(null,true)}</div><h3>Journal</h3>
+ ${its.length?its.map(i=>`<div class="row"><span style="flex:0 0 78px">${fr(i.date)}</span><span><b>${esc(P(i.pid)?.name||'?')}</b> · ${esc(i.type)}${i.qty!=null?' · '+nf(i.qty):''} <span class="mut">${esc(i.note)}</span></span><button class="btn del" style="flex:0" onclick="delInter('${i.id}')" aria-label="Supprimer">×</button></div>`).join(''):'<p class="mut">Journal vide.</p>'}`}
+
+function vStats(){if(!S.parcels.length)return empty;
+ const y=S.year,by={};S.parcels.forEach(p=>{const c=p.cult[y]||'Non défini';by[c]=(by[c]||0)+p.ha});
+ const tot=S.parcels.reduce((t,p)=>t+p.ha,0);
+ const yrs=[...new Set(S.inter.map(i=>+i.date.slice(0,4)).concat(y))].sort((a,b)=>b-a);
+ const row=a=>{const it=S.inter.filter(i=>i.date.startsWith(a));
+  const uniq=t=>[...new Set(it.filter(i=>i.type===t).map(i=>i.pid))].map(P).filter(Boolean);
+  return`<tr><td>${a}</td><td>${nf(uniq('Fauche').reduce((s,p)=>s+p.ha,0))} ha</td><td>${nf(it.filter(i=>i.type==='Fumier').reduce((s,i)=>s+(i.qty||0),0))} t</td><td>${uniq('Pâturage').length}</td></tr>`};
+ return`<h3>Surface totale : ${nf(tot)} ha</h3><div class="card"><b>Répartition des cultures ${y}</b>
+ ${Object.entries(by).sort((a,b)=>b[1]-a[1]).map(([c,h])=>`<div class="row" style="flex-wrap:nowrap"><span style="flex:0 0 130px">${c}</span><div class="bar" style="flex:none;width:${Math.max(4,h/tot*100*0.5)}%;background:${CU[c]}"></div><span style="flex:0 0 auto">${nf(h)} ha</span></div>`).join('')}</div>
+ <div class="card"><b>Comparaison des années</b><table><tr><th>Année</th><th>Fauché</th><th>Fumier</th><th>Parcelles pâturées</th></tr>${yrs.map(row).join('')}</table></div>
+ <div class="card"><b>Données</b><p class="mut">Les données sont enregistrées dans ce navigateur. Faites une sauvegarde régulière.</p>
+ <div class="row"><button class="btn" onclick="exportData()">Exporter la sauvegarde</button><button class="btn alt" onclick="$('#bk').click()">Restaurer</button><input type="file" id="bk" accept=".json" hidden onchange="importData(event)"></div></div>`}
+function exportData(){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(S)],{type:'application/json'}));a.download='askell-parcelles-'+today()+'.json';a.click()}
+async function importData(e){try{const j=JSON.parse(await e.target.files[0].text());if(!Array.isArray(j.parcels))throw 0;S=Object.assign(S,j);save();draw();go('stats');toast('Sauvegarde restaurée')}catch(x){toast('Fichier de sauvegarde invalide')}}
+
+/* ---------- année ---------- */
+const cy=new Date().getFullYear();
+$('#year').innerHTML=[cy+1,cy,cy-1,cy-2,cy-3,cy-4].map(a=>`<option ${a===S.year?'selected':''}>${a}</option>`).join('');
+$('#year').onchange=e=>{S.year=+e.target.value;save();go(curTab)};
+go('map');
+</script>
+</body>
+</html>
